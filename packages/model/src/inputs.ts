@@ -6,12 +6,13 @@
 import * as v from "valibot";
 import { z } from "zod";
 import { FILES_WITH_SANDBOX } from "./files";
-import { canonicalJson, mcpToolDefinitionsSize } from "./mcp-tools";
+import { canonicalJson, type McpToolDefinition, mcpToolDefinitionsSize } from "./mcp-tools";
 import { canonicalGitHubId, registryRowId } from "./review-continuation";
 import {
 	array,
 	boolean,
 	check,
+	discriminatedUnion,
 	gtValue,
 	integer,
 	intersect,
@@ -19,6 +20,7 @@ import {
 	maxLength,
 	maxValue,
 	minLength,
+	minValue,
 	nullValue,
 	number,
 	object,
@@ -42,6 +44,7 @@ import {
 	REPOSITORY_PROVIDERS,
 	REPOSITORY_RUNTIMES,
 	RUN_STATUSES,
+	type RunStatus,
 	SETUP_RUNTIMES,
 	type SetupRuntime,
 	TEAM_EDGE_KINDS,
@@ -50,44 +53,32 @@ import {
 } from "./vocabulary";
 
 /** A path inside a repository: relative, with forward slashes and no `.` or `..` segments. */
-export const repositoryPath = z
-	.string()
-	.min(1)
-	.max(1024)
-	.refine(isRepositoryPath, "Must be a relative path inside the repository");
+export const repositoryPath = pipe(
+	string(),
+	minLength(1),
+	maxLength(1024),
+	refineWith((path: string) =>
+		hasSafeSegments(path) ? null : "Must be a relative path inside the repository",
+	),
+);
 
-function isRepositoryPath(path: string): boolean {
+function hasSafeSegments(path: string): boolean {
 	if (path.includes("\\") || path.includes("\0")) return false;
 	return path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
 
+/** Whether `path` is a `repositoryPath`. */
+export const isRepositoryPath = (path: unknown): boolean => v.is(repositoryPath, path);
+
 /** A Git object id (SHA-1), as GitHub reports commits and blobs. */
-export const gitObjectId = z.string().regex(/^[0-9a-f]{40}$/, "Must be a Git object id");
+export const gitObjectId = pipe(string(), matching(/^[0-9a-f]{40}$/, "Must be a Git object id"));
 
 /**
  * Fields an adapter read from a file, such as a skill's front matter or an MCP server's command,
  * for showing and searching. Flat on purpose: the whole configuration is in the files, and an
  * environment's values never belong here, only their names.
  */
-export const metadata = z
-	.record(
-		z.string().min(1).max(100),
-		z.union([
-			z.string().max(2000),
-			z.number(),
-			z.boolean(),
-			z.null(),
-			z.array(z.string().max(500)).max(200),
-		]),
-	)
-	.refine((fields) => Object.keys(fields).length <= 50, "At most 50 fields");
-export type Metadata = z.infer<typeof metadata>;
-
-/**
- * `metadata`, for the Valibot schemas: the fields of a setup's assets. The zod one stays for
- * repository scans until they move (AGT-391).
- */
-const assetMetadata = pipe(
+export const metadata = pipe(
 	record(
 		pipe(string(), minLength(1), maxLength(100)),
 		union([
@@ -98,8 +89,11 @@ const assetMetadata = pipe(
 			pipe(array(pipe(string(), maxLength(500))), maxLength(200)),
 		]),
 	),
-	refineWith((fields: Metadata) => (Object.keys(fields).length <= 50 ? null : "At most 50 fields")),
+	refineWith((fields: Record<string, string | number | boolean | null | string[]>) =>
+		Object.keys(fields).length <= 50 ? null : "At most 50 fields",
+	),
 );
+export type Metadata = v.InferOutput<typeof metadata>;
 
 /**
  * zod's `z.url({ protocol: /^https$/ })` without `normalize`. zod read the text trimmed as a link,
@@ -159,123 +153,127 @@ export const MAX_FILE_LENGTH = 1_000_000;
  * One file of an asset. Binary and very large files can be given by `blob` and `size` alone,
  * which is enough to see that they changed.
  */
-export const scannedFile = z
-	.object({
-		/**
-		 * Relative to the asset's directory: the asset's `path` when it is a directory, such as a
-		 * skill, and that path's parent when it is a file. The same skill or `CLAUDE.md` in two
-		 * repositories then has the same files, wherever it sits. A plugin at the repository root
-		 * is the exception; see `repositoryPathOf`.
-		 */
-		path: repositoryPath,
-		content: z.string().max(MAX_FILE_LENGTH).optional(),
-		/** Git's id for the content. The registry checks it when `content` is given too. */
-		blob: gitObjectId.optional(),
-		/** In bytes. */
-		size: z.number().int().nonnegative().optional(),
-	})
-	.refine(
-		(file) => file.content !== undefined || (file.blob !== undefined && file.size !== undefined),
-		"A file needs its content, or its blob and size",
-	);
-export type ScannedFile = z.infer<typeof scannedFile>;
+const scannedFileFields = object({
+	/**
+	 * Relative to the asset's directory: the asset's `path` when it is a directory, such as a
+	 * skill, and that path's parent when it is a file. The same skill or `CLAUDE.md` in two
+	 * repositories then has the same files, wherever it sits. A plugin at the repository root
+	 * is the exception; see `repositoryPathOf`.
+	 */
+	path: repositoryPath,
+	content: v.optional(pipe(string(), maxLength(MAX_FILE_LENGTH))),
+	/** Git's id for the content. The registry checks it when `content` is given too. */
+	blob: v.optional(gitObjectId),
+	/** In bytes. */
+	size: v.optional(pipe(integer(), minValue(0))),
+});
+export const scannedFile = pipe(
+	scannedFileFields,
+	refineWith((file: v.InferOutput<typeof scannedFileFields>) =>
+		file.content !== undefined || (file.blob !== undefined && file.size !== undefined)
+			? null
+			: "A file needs its content, or its blob and size",
+	),
+);
+export type ScannedFile = v.InferOutput<typeof scannedFile>;
 
 /**
  * A file a scan read, as the repository's tree has it: every file an adapter wants, which
  * includes every file a setup writes. Drift compares them with what a setup wrote there.
  */
-export const scannedTreeFile = z.object({
+export const scannedTreeFile = object({
 	path: repositoryPath,
 	blob: gitObjectId,
 	/** In bytes. */
-	size: z.number().int().nonnegative(),
+	size: pipe(integer(), minValue(0)),
 	/** A symlink's blob holds the path it points to. */
-	symlink: z.boolean(),
+	symlink: boolean(),
 	/** The text, when the scan read it. The registry checks it against `blob`. */
-	content: z.string().max(MAX_FILE_LENGTH).optional(),
+	content: v.optional(pipe(string(), maxLength(MAX_FILE_LENGTH))),
 });
-export type ScannedTreeFile = z.infer<typeof scannedTreeFile>;
+export type ScannedTreeFile = v.InferOutput<typeof scannedTreeFile>;
 
 /** Most files one scan may list. Agent configuration is far smaller. */
 export const MAX_SCANNED_FILES = 10_000;
 
-export const detectedAsset = z.object({
-	kind: z.enum(ASSET_KINDS),
+export const detectedAsset = object({
+	kind: picklist(ASSET_KINDS),
 	/**
 	 * Identifies the asset across scans of one repository: its path, or a path and a name for
 	 * part of a file, such as `.mcp.json#github` for one server.
 	 */
-	key: z.string().min(1).max(1200),
-	name: z.string().min(1).max(200),
-	description: z.string().max(2000).nullable(),
+	key: pipe(string(), minLength(1), maxLength(1200)),
+	name: pipe(string(), minLength(1), maxLength(200)),
+	description: v.nullable(pipe(string(), maxLength(2000))),
 	/** The file or directory it was read from. */
 	path: repositoryPath,
 	/** What it is made of. For part of a file, the part's own text under the file's name. */
-	files: z.array(scannedFile).min(1).max(500),
+	files: pipe(array(scannedFile), minLength(1), maxLength(500)),
 	metadata,
 });
-export type DetectedAsset = z.infer<typeof detectedAsset>;
+export type DetectedAsset = v.InferOutput<typeof detectedAsset>;
 
-export const detectedAgent = z.object({
-	runtime: z.enum(REPOSITORY_RUNTIMES),
+export const detectedAgent = object({
+	runtime: picklist(REPOSITORY_RUNTIMES),
 	/**
 	 * Identifies the agent across scans, together with `runtime`: `main` for the coding agent
 	 * itself, or the path of a subagent's definition.
 	 */
-	key: z.string().min(1).max(1200),
-	name: z.string().min(1).max(200),
-	description: z.string().max(2000).nullable(),
-	model: z.string().max(200).nullable(),
+	key: pipe(string(), minLength(1), maxLength(1200)),
+	name: pipe(string(), minLength(1), maxLength(200)),
+	description: v.nullable(pipe(string(), maxLength(2000))),
+	model: v.nullable(pipe(string(), maxLength(200))),
 	/** The file that defines it, if one does. */
-	path: repositoryPath.nullable(),
+	path: v.nullable(repositoryPath),
 	metadata,
 	/** Keys of the assets in the same scan that this agent reads. */
-	assets: z.array(z.string()).max(5000),
+	assets: pipe(array(string()), maxLength(5000)),
 });
-export type DetectedAgent = z.infer<typeof detectedAgent>;
+export type DetectedAgent = v.InferOutput<typeof detectedAgent>;
 
 /**
  * Something a scan could not read, such as a settings file that is not valid JSON. `path` is null
  * for a problem with the repository as a whole, such as a tree too large to read whole.
  */
-export const scanProblem = z.object({
-	path: repositoryPath.nullable(),
-	message: z.string().min(1).max(500),
+export const scanProblem = object({
+	path: v.nullable(repositoryPath),
+	message: pipe(string(), minLength(1), maxLength(500)),
 });
-export type ScanProblem = z.infer<typeof scanProblem>;
+export type ScanProblem = v.InferOutput<typeof scanProblem>;
 
 /** Everything one scan found in a repository at one commit. */
-export const scanResult = z
-	.object({
-		commit: gitObjectId,
-		/** When the scanner read the repository. A scan older than the last one applied is ignored. */
-		scannedAt: z.number().int().nonnegative(),
-		agents: z.array(detectedAgent).max(500),
-		assets: z.array(detectedAsset).max(5000),
-		problems: z.array(scanProblem).max(100),
-		files: z.array(scannedTreeFile).max(MAX_SCANNED_FILES),
-	})
-	.superRefine((scan, ctx) => {
+const scanFields = object({
+	commit: gitObjectId,
+	/** When the scanner read the repository. A scan older than the last one applied is ignored. */
+	scannedAt: pipe(integer(), minValue(0)),
+	agents: pipe(array(detectedAgent), maxLength(500)),
+	assets: pipe(array(detectedAsset), maxLength(5000)),
+	problems: pipe(array(scanProblem), maxLength(100)),
+	files: pipe(array(scannedTreeFile), maxLength(MAX_SCANNED_FILES)),
+});
+export const scanResult = pipe(
+	scanFields,
+	refineAll((scan: v.InferOutput<typeof scanFields>) => {
+		const problems: Problem[] = [];
 		const filePaths = new Set<string>();
 		for (const [index, file] of scan.files.entries()) {
 			if (filePaths.has(file.path)) {
-				ctx.addIssue({ code: "custom", path: ["files", index, "path"], message: "Duplicate path" });
+				problems.push({ message: "Duplicate path", path: ["files", index, "path"] });
 			}
 			filePaths.add(file.path);
 		}
 		const assetKeys = new Set<string>();
 		for (const [index, asset] of scan.assets.entries()) {
 			if (assetKeys.has(asset.key)) {
-				ctx.addIssue({ code: "custom", path: ["assets", index, "key"], message: "Duplicate key" });
+				problems.push({ message: "Duplicate key", path: ["assets", index, "key"] });
 			}
 			assetKeys.add(asset.key);
 			const paths = new Set<string>();
 			for (const [at, file] of asset.files.entries()) {
 				if (paths.has(file.path)) {
-					ctx.addIssue({
-						code: "custom",
-						path: ["assets", index, "files", at, "path"],
+					problems.push({
 						message: "Duplicate path",
+						path: ["assets", index, "files", at, "path"],
 					});
 				}
 				paths.add(file.path);
@@ -285,21 +283,22 @@ export const scanResult = z
 		for (const [index, agent] of scan.agents.entries()) {
 			const key = `${agent.runtime}\0${agent.key}`;
 			if (agentKeys.has(key)) {
-				ctx.addIssue({ code: "custom", path: ["agents", index, "key"], message: "Duplicate key" });
+				problems.push({ message: "Duplicate key", path: ["agents", index, "key"] });
 			}
 			agentKeys.add(key);
 			for (const [at, assetKey] of agent.assets.entries()) {
 				if (!assetKeys.has(assetKey)) {
-					ctx.addIssue({
-						code: "custom",
-						path: ["agents", index, "assets", at],
+					problems.push({
 						message: "No asset in this scan has this key",
+						path: ["agents", index, "assets", at],
 					});
 				}
 			}
 		}
-	});
-export type ScanResult = z.infer<typeof scanResult>;
+		return problems;
+	}),
+);
+export type ScanResult = v.InferOutput<typeof scanResult>;
 
 /** A project's name and description, as `projectInput` checks them. */
 const projectFields = {
@@ -347,20 +346,10 @@ export const writtenAssetInput = object({
 export type WrittenAssetInput = v.InferInput<typeof writtenAssetInput>;
 
 /** New text for some files of a library asset; the files not listed keep their text. */
-/** `repositoryPath`, for the Valibot schemas: a library asset's files. */
-const filePath = pipe(
-	string(),
-	minLength(1),
-	maxLength(1024),
-	refineWith((path: string) =>
-		isRepositoryPath(path) ? null : "Must be a relative path inside the repository",
-	),
-);
-
 const FILE_TWICE = "A file is listed twice";
 /** A library asset's files: each path once, with at most `MAX_WRITTEN_LENGTH` of text. */
 const assetFiles = pipe(
-	array(object({ path: filePath, content: pipe(string(), maxLength(MAX_WRITTEN_LENGTH)) })),
+	array(object({ path: repositoryPath, content: pipe(string(), maxLength(MAX_WRITTEN_LENGTH)) })),
 	minLength(1),
 	maxLength(500),
 	refineWith((files: { path: string; content: string }[]) =>
@@ -437,8 +426,8 @@ const manifestFields = object({
 				 * A file or a folder, relative to `setup.json`. A folder's files keep their paths
 				 * below it, as a skill's do; a file stands alone under its own name.
 				 */
-				path: filePath,
-				metadata: v.optional(assetMetadata, {}),
+				path: repositoryPath,
+				metadata: v.optional(metadata, {}),
 				/**
 				 * For an MCP server whose address differs from one install to the next, such as a
 				 * self-hosted one: what to ask for. The file holds an example address, and whoever
@@ -482,7 +471,7 @@ const importFields = object({
 				kind: picklist(ASSET_KINDS),
 				name: assetName,
 				description: v.pipe(assetDescription, emptyAsNull),
-				metadata: v.optional(assetMetadata, {}),
+				metadata: v.optional(metadata, {}),
 				files: assetFiles,
 			}),
 		),
@@ -661,50 +650,58 @@ export const MCP_CHECK_LIMITS = { tools: 200, name: 200, description: 500 };
 export const MCP_TOOL_PIN_LIMITS = { description: 2000, schema: 10_000, total: 100_000 };
 
 /** Canonical JSON of one schema object, bounded so an untrusted server cannot fill the registry. */
-const mcpSchemaText = z
-	.string()
-	.min(2)
-	.max(MCP_TOOL_PIN_LIMITS.schema)
-	.refine((text) => {
+const mcpSchemaText = pipe(
+	string(),
+	minLength(2),
+	maxLength(MCP_TOOL_PIN_LIMITS.schema),
+	refineWith((text: string) => {
 		try {
 			const parsed: unknown = JSON.parse(text);
-			return (
-				typeof parsed === "object" &&
+			return typeof parsed === "object" &&
 				parsed !== null &&
 				!Array.isArray(parsed) &&
 				canonicalJson(parsed) === text
-			);
+				? null
+				: "A tool schema is not canonical JSON";
 		} catch {
-			return false;
+			return "A tool schema is not canonical JSON";
 		}
-	}, "A tool schema is not canonical JSON");
+	}),
+);
 
 /** A tool definition as the registry pins it. */
-export const mcpToolDefinition = z.object({
-	name: z.string().min(1).max(MCP_CHECK_LIMITS.name),
-	description: z.string().max(MCP_TOOL_PIN_LIMITS.description),
+export const mcpToolDefinition = object({
+	name: pipe(string(), minLength(1), maxLength(MCP_CHECK_LIMITS.name)),
+	description: pipe(string(), maxLength(MCP_TOOL_PIN_LIMITS.description)),
 	inputSchema: mcpSchemaText,
-	outputSchema: mcpSchemaText.nullable(),
+	outputSchema: v.nullable(mcpSchemaText),
 });
-export type McpToolDefinitionInput = z.infer<typeof mcpToolDefinition>;
+export type McpToolDefinitionInput = v.InferOutput<typeof mcpToolDefinition>;
 
-const uniqueToolNames = (tools: readonly { name: string }[]) =>
-	new Set(tools.map((tool) => tool.name)).size === tools.length;
+/** The tools a check or an observation found: each named once, and small enough to pin. */
+const observedTools = () =>
+	pipe(
+		array(mcpToolDefinition),
+		maxLength(MCP_CHECK_LIMITS.tools),
+		refineWith((tools: McpToolDefinition[]) =>
+			new Set(tools.map((tool) => tool.name)).size === tools.length
+				? null
+				: "A tool is offered twice",
+		),
+		refineWith((tools: McpToolDefinition[]) =>
+			mcpToolDefinitionsSize(tools) <= MCP_TOOL_PIN_LIMITS.total
+				? null
+				: "The tool definitions are too large to pin",
+		),
+	);
 
 /** The tool definitions one observation of one server version carries. */
-export const mcpToolObservation = z.object({
-	assetId: z.string().min(1).max(64),
-	version: z.number().int().positive(),
-	tools: z
-		.array(mcpToolDefinition)
-		.max(MCP_CHECK_LIMITS.tools)
-		.refine(uniqueToolNames, "A tool is offered twice")
-		.refine(
-			(tools) => mcpToolDefinitionsSize(tools) <= MCP_TOOL_PIN_LIMITS.total,
-			"The tool definitions are too large to pin",
-		),
+export const mcpToolObservation = object({
+	assetId: pipe(string(), minLength(1), maxLength(64)),
+	version: pipe(integer(), gtValue(0)),
+	tools: observedTools(),
 });
-export type McpToolObservationInput = z.input<typeof mcpToolObservation>;
+export type McpToolObservationInput = v.InferInput<typeof mcpToolObservation>;
 
 /** A tool of an MCP server, by the name the server gives it. */
 const toolName = pipe(
@@ -1010,11 +1007,11 @@ export const telemetryInput = object({
 export type TelemetryInput = v.InferInput<typeof telemetryInput>;
 
 /** How exporting a run's trace went, as the runtime reports it. */
-export const telemetryExportResult = z.discriminatedUnion("ok", [
-	z.object({ ok: z.literal(true) }),
-	z.object({ ok: z.literal(false), error: z.string().min(1).max(500) }),
+export const telemetryExportResult = discriminatedUnion("ok", [
+	object({ ok: v.literal(true) }),
+	object({ ok: v.literal(false), error: pipe(string(), minLength(1), maxLength(500)) }),
 ]);
-export type TelemetryExportResult = z.input<typeof telemetryExportResult>;
+export type TelemetryExportResult = v.InferInput<typeof telemetryExportResult>;
 
 /** The one file of an environment set, as the library stores it. */
 export const ENV_FILE = "environment.json";
@@ -1095,59 +1092,67 @@ export const envSecretInput = object({
 });
 export type EnvSecretInput = v.InferInput<typeof envSecretInput>;
 
-const tokenCount = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const tokenCount = () => pipe(integer(), minValue(0), maxValue(Number.MAX_SAFE_INTEGER));
 
-const decisionCount = z.number().int().min(0).max(1_000_000);
-export const wouldRefuseCounts = z.object({
-	total: decisionCount,
-	email: decisionCount,
-	url: decisionCount,
-	ip: decisionCount,
+const decisionCount = () => pipe(integer(), minValue(0), maxValue(1_000_000));
+export const wouldRefuseCounts = object({
+	total: decisionCount(),
+	email: decisionCount(),
+	url: decisionCount(),
+	ip: decisionCount(),
 });
-export type WouldRefuseCounts = z.infer<typeof wouldRefuseCounts>;
+export type WouldRefuseCounts = v.InferOutput<typeof wouldRefuseCounts>;
 
-const byteCount = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const byteCount = tokenCount;
+/** A time in milliseconds since 1970, after it began. */
+const moment = () => pipe(integer(), gtValue(0));
 
 /** How one gateway MCP tool call ended, as metadata only: never its input, output or error text. */
-export const toolCallReport = z.object({
+export const toolCallReport = object({
 	/** The trace span's id, which makes a retried report idempotent. */
-	id: z.string().min(1).max(64),
-	server: z.string().min(1).max(200),
-	tool: z.string().min(1).max(200),
-	step: z.number().int().min(0).max(10_000),
-	status: z.enum(TOOL_CALL_STATUSES),
-	startedAt: z.number().int().positive(),
-	endedAt: z.number().int().positive().nullable(),
-	inputBytes: byteCount,
-	outputBytes: byteCount.nullable(),
+	id: pipe(string(), minLength(1), maxLength(64)),
+	server: pipe(string(), minLength(1), maxLength(200)),
+	tool: pipe(string(), minLength(1), maxLength(200)),
+	step: pipe(integer(), minValue(0), maxValue(10_000)),
+	status: picklist(TOOL_CALL_STATUSES),
+	startedAt: moment(),
+	endedAt: v.nullable(moment()),
+	inputBytes: byteCount(),
+	outputBytes: v.nullable(byteCount()),
 	/** The rule that decided the call, when one did; never its conditions. */
-	ruleId: z.string().min(1).max(64).nullable().optional(),
-	ruleEffect: z.enum(["refuse", "allow"]).nullable().optional(),
+	ruleId: v.optional(v.nullable(pipe(string(), minLength(1), maxLength(64)))),
+	ruleEffect: v.optional(v.nullable(picklist(["refuse", "allow"]))),
 });
-export type ToolCallReport = z.input<typeof toolCallReport>;
+export type ToolCallReport = v.InferInput<typeof toolCallReport>;
 
 export const TOOL_CALL_REPORT_CHUNK = 100;
 
 /** One chunk of a run's tool-call report. Chunks stay small because a long run can make many calls. */
-export const toolCallReportBatch = z.array(toolCallReport).max(TOOL_CALL_REPORT_CHUNK);
-export type ToolCallReportBatch = z.input<typeof toolCallReportBatch>;
+export const toolCallReportBatch = pipe(array(toolCallReport), maxLength(TOOL_CALL_REPORT_CHUNK));
+export type ToolCallReportBatch = v.InferInput<typeof toolCallReportBatch>;
+
+/** The statuses a run ends in: all but running. */
+const ENDED_STATUSES = RUN_STATUSES.filter((status) => status !== "running") as [
+	Exclude<RunStatus, "running">,
+	...Exclude<RunStatus, "running">[],
+];
 
 /** How a run ended, as the runtime reports it to the registry. */
-export const runFinish = z.object({
-	status: z.enum(RUN_STATUSES).exclude(["running"]),
+export const runFinish = object({
+	status: picklist(ENDED_STATUSES),
 	/** Why it failed, in the app's words; never a provider's message. */
-	error: z.string().max(500).nullable(),
+	error: v.nullable(pipe(string(), maxLength(500))),
 	/** Model requests it made. */
-	steps: z.number().int().min(0).max(10_000),
-	inputTokens: tokenCount,
-	outputTokens: tokenCount,
+	steps: pipe(integer(), minValue(0), maxValue(10_000)),
+	inputTokens: tokenCount(),
+	outputTokens: tokenCount(),
 	/** Input read from the provider's cache, counted in `inputTokens` too. */
-	cachedInputTokens: tokenCount,
+	cachedInputTokens: tokenCount(),
 	/** Estimated cost in millionths of a dollar; null when a model it used has no prices. */
-	cost: tokenCount.nullable(),
-	endedAt: z.number().int().positive(),
+	cost: v.nullable(tokenCount()),
+	endedAt: moment(),
 });
-export type RunFinish = z.input<typeof runFinish>;
+export type RunFinish = v.InferInput<typeof runFinish>;
 
 // A commit id: SHA-1, or SHA-256 once a repository moves to it.
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -1223,26 +1228,26 @@ export const RUNS_PER_PAGE = 50;
 export const TOOL_CALLS_PER_PAGE = 50;
 export const TOOL_CALL_EXPORT_LIMIT = 5000;
 
-export const toolCallCursor = z.object({
-	startedAt: z.number().int().positive(),
-	id: z.string().min(1).max(64),
+export const toolCallCursor = object({
+	startedAt: moment(),
+	id: pipe(string(), minLength(1), maxLength(64)),
 });
-export type ToolCallCursor = z.input<typeof toolCallCursor>;
+export type ToolCallCursor = v.InferInput<typeof toolCallCursor>;
 
 /** Cross-run tool-call filters. `search` matches the agent, server or tool as contained text. */
-export const toolCallFilter = z.object({
-	search: z.string().trim().max(200).optional(),
-	status: z.enum(TOOL_CALL_STATUSES).optional(),
-	before: toolCallCursor.optional(),
+export const toolCallFilter = object({
+	search: v.optional(pipe(string(), v.trim(), maxLength(200))),
+	status: v.optional(picklist(TOOL_CALL_STATUSES)),
+	before: v.optional(toolCallCursor),
 });
-export type ToolCallFilter = z.input<typeof toolCallFilter>;
+export type ToolCallFilter = v.InferInput<typeof toolCallFilter>;
 
 /** Where a page of runs starts: right after this run, in the list's order. */
-export const runCursor = z.object({
-	startedAt: z.number().int().positive(),
-	id: z.string().min(1).max(64),
+export const runCursor = object({
+	startedAt: moment(),
+	id: pipe(string(), minLength(1), maxLength(64)),
 });
-export type RunCursor = z.infer<typeof runCursor>;
+export type RunCursor = v.InferOutput<typeof runCursor>;
 
 /**
  * How far one message to a team can go: how deep turns nest below the turn the message started,
@@ -1265,18 +1270,8 @@ export const turnVia = z.object({
 export type TurnVia = z.input<typeof turnVia>;
 
 /** What checking an MCP server found: its tools, or why it could not be reached. */
-export const mcpCheckResult = z.discriminatedUnion("ok", [
-	z.object({
-		ok: z.literal(true),
-		tools: z
-			.array(mcpToolDefinition)
-			.max(MCP_CHECK_LIMITS.tools)
-			.refine(uniqueToolNames, "A tool is offered twice")
-			.refine(
-				(tools) => mcpToolDefinitionsSize(tools) <= MCP_TOOL_PIN_LIMITS.total,
-				"The tool definitions are too large to pin",
-			),
-	}),
-	z.object({ ok: z.literal(false), error: z.string().max(1000) }),
+export const mcpCheckResult = discriminatedUnion("ok", [
+	object({ ok: v.literal(true), tools: observedTools() }),
+	object({ ok: v.literal(false), error: pipe(string(), maxLength(1000)) }),
 ]);
-export type McpCheckResult = z.infer<typeof mcpCheckResult>;
+export type McpCheckResult = v.InferOutput<typeof mcpCheckResult>;

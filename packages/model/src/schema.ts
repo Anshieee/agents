@@ -2,7 +2,7 @@ import * as v from "valibot";
 
 export { type ZodIssue, zodIssue, zodUrlExpected } from "./zod-issue";
 
-import { ZOD_UNPATHED, type ZodIssue, zodIssue, zodUrlExpected } from "./zod-issue";
+import { ZOD_INSTANCEOF, ZOD_UNPATHED, type ZodIssue, zodIssue, zodUrlExpected } from "./zod-issue";
 
 /**
  * Schemas on Valibot with zod's words and zod's behaviour where the two differ, so every refusal a
@@ -313,6 +313,16 @@ function format<T extends v.RegexAction<string, string>>(action: T, type: string
 
 export const uuid = () => v.pipe(string(), format(v.regex(UUID, "Invalid UUID"), "uuid_format"));
 
+/**
+ * zod's `z.instanceof(cls)`: anything not made by `cls` is "Invalid input", and no check after it
+ * runs.
+ */
+export const instance = <T>(cls: abstract new (...args: never[]) => T) =>
+	Object.assign(
+		v.custom<T>((input) => input instanceof cls, INVALID_INPUT),
+		{ expects: ZOD_INSTANCEOF },
+	);
+
 /** zod's `.refine`. */
 export const check = <T>(requirement: (value: T) => boolean, message: string) =>
 	v.check<T, string>(requirement, message);
@@ -325,6 +335,10 @@ export const picklist = <const T extends readonly [string | number, ...(string |
 			? `Invalid input: expected ${primitive(values[0])}`
 			: `Invalid option: expected one of ${values.map(primitive).join("|")}`,
 	);
+
+/** zod's `z.literal(true)` or `z.literal(false)`, in its words. */
+export const booleanLiteral = <const T extends boolean>(value: T) =>
+	picklist([value as unknown as string]) as unknown as v.GenericSchema<T, T>;
 
 export const array = <T extends v.GenericSchema>(item: T) => v.array(item, expected("array"));
 
@@ -524,25 +538,44 @@ function noArray<T extends v.GenericSchema>(schema: T, type = "object"): T {
 }
 
 /**
- * zod's `z.record(key, value)`. Each key is checked in turn: one the key schema refuses is a
- * single "Invalid key in record" problem holding the key's own problems, and its value is not
- * read; otherwise the value's problems are under the key.
+ * zod's test of a plain object: one whose constructor, if it has one, is a function whose prototype
+ * has its own `isPrototypeOf`, as Object's does. A Date, a Map or a class's instance is not.
+ */
+function zodPlainObject(input: object): boolean {
+	const made = (input as { constructor?: unknown }).constructor;
+	if (made === undefined || typeof made !== "function") return true;
+	const prototype = (made as { prototype?: unknown }).prototype;
+	if (!prototype || typeof prototype !== "object") return false;
+	return Object.hasOwn(prototype, "isPrototypeOf");
+}
+
+/**
+ * zod's `z.record(key, value)`. Only a plain object is a record. Each enumerable key is checked in
+ * turn, its symbols after its names: one the key schema refuses is a single "Invalid key in record"
+ * problem holding the key's own problems, and its value is not read; otherwise the value's problems
+ * are under the key.
  */
 export const record = <K extends v.GenericSchema<string, string>, T extends v.GenericSchema>(
 	key: K,
 	value: T,
 ) => {
 	const base = v.record(key, value, expected("record"));
+	const notRecord = v.custom(() => false, expected("record"));
 	const checked = withRun(
 		base,
 		(dataset: v.UnknownDataset, config: v.Config<v.BaseIssue<unknown>>) => {
 			const input = dataset.value;
-			if (!input || typeof input !== "object") return base["~run"](dataset, config);
-			const entries = input as Record<string, unknown>;
+			if (!input || typeof input !== "object" || Array.isArray(input))
+				return base["~run"](dataset, config);
+			if (!zodPlainObject(input)) return notRecord["~run"](dataset, config);
+			const entries = input as Record<PropertyKey, unknown>;
 			const issues: v.BaseIssue<unknown>[] = [];
 			const output: Record<string, unknown> = {};
 			let typed = true;
-			for (const name of Object.keys(entries)) {
+			const symbols = Object.getOwnPropertySymbols(entries).filter((symbol) =>
+				Object.prototype.propertyIsEnumerable.call(entries, symbol),
+			);
+			for (const name of [...Object.keys(entries), ...symbols]) {
 				if (name === "__proto__") continue;
 				const item = entries[name];
 				const step = { type: "object", origin: "value", input, key: name, value: item };
@@ -554,7 +587,7 @@ export const record = <K extends v.GenericSchema<string, string>, T extends v.Ge
 						type: "invalid_key",
 						input: name,
 						expected: null,
-						received: `"${name}"`,
+						received: typeof name === "symbol" ? String(name) : `"${name}"`,
 						message: "Invalid key in record",
 						requirement: keyed.issues,
 						path: [step],
@@ -595,12 +628,13 @@ export function intersect<A extends v.GenericSchema, B extends v.GenericSchema>(
 	});
 }
 
-type Kind = "strict" | "strip";
+type Kind = "strict" | "strip" | "loose";
 
 /**
  * An object, checked as zod did: a missing key is checked against its own schema ("expected string,
  * received undefined"), and an array is not an object. A strict one names every unknown key at once,
- * on the object, after the problems of its keys, and an unknown key stops nothing else.
+ * on the object, after the problems of its keys, and an unknown key stops nothing else. A loose one
+ * keeps its unknown keys, as zod's `.loose()` did.
  */
 function objectOf<T extends v.ObjectEntries>(kind: Kind, entries: T) {
 	const message = (issue: v.BaseIssue<unknown>): string =>
@@ -670,6 +704,7 @@ function objectOf<T extends v.ObjectEntries>(kind: Kind, entries: T) {
 
 export const strictObject = <T extends v.ObjectEntries>(entries: T) => objectOf("strict", entries);
 export const object = <T extends v.ObjectEntries>(entries: T) => objectOf("strip", entries);
+export const looseObject = <T extends v.ObjectEntries>(entries: T) => objectOf("loose", entries);
 
 /** A part of the address that is dropped, not refused, when it is not what it should be. */
 export const optionalOrDropped = <T extends v.GenericSchema>(schema: T) =>

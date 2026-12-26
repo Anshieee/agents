@@ -115,7 +115,6 @@
       "dependencies": {
         "@gateweave/agents-model": "workspace:*",
         "valibot": "catalog:",
-        "zod": "catalog:",
       },
       "devDependencies": {
         "@types/node": "catalog:",
@@ -145,7 +144,6 @@
         "@gateweave/agents-model": "workspace:*",
         "drizzle-orm": "catalog:",
         "valibot": "catalog:",
-        "zod": "catalog:",
       },
       "devDependencies": {
         "@cloudflare/vitest-plugin": "catalog:",

@@ -109,6 +109,31 @@ export const INPUTS = [
 	"setupPinsSet",
 	"toolCalls",
 	"runsPage",
+	"registryRow",
+	"registryBareRow",
+	"providerPick",
+	"assetRead",
+	"projectRepositories",
+	"versionDiff",
+	"readyMadeSetup",
+	"setupRepository",
+	"agentChecks",
+	"autoAccept",
+	"toolPinAccept",
+	"toolRuleList",
+	"toolRuleCreate",
+	"toolRuleEdit",
+	"trackConnectedSearch",
+	"agentsPageSearch",
+	"chatConversation",
+	"chatAgent",
+	"chatTeam",
+	"runRow",
+	"runDraft",
+	"runExpectation",
+	"runVerify",
+	"runReplay",
+	"runExpectationLimit",
 ] as const;
 export type InputName = (typeof INPUTS)[number];
 export type InputCase = { input: InputName; value: unknown };
@@ -123,6 +148,17 @@ const around = (limit: number): unknown[] => [
 	text(limit + 1),
 	text(limit, EMOJI),
 	text(limit + 1, EMOJI),
+];
+const REVISION = "0123456789abcdef0123456789abcdef";
+const REVISIONS: readonly unknown[] = [
+	REVISION,
+	REVISION.toUpperCase(),
+	REVISION.slice(1),
+	`${REVISION}0`,
+	` ${REVISION}`,
+	"",
+	5,
+	null,
 ];
 const IDS: readonly unknown[] = ["m-1", "", ...around(64), ...OTHER];
 const KINDS: readonly unknown[] = [...MEMORY_KINDS, "", "Fact", ...OTHER];
@@ -531,7 +567,88 @@ const triggerPools = (prefix: string): Record<string, readonly unknown[]> => ({
 });
 
 type Bag = Record<string, unknown>;
-type Shape = { base: () => Bag | string; pools: Record<string, readonly unknown[]> };
+type Shape = {
+	base: () => Bag | string;
+	pools: Record<string, readonly unknown[]>;
+	/** How many random mixes, when not inputCases' own number: none for values too long to repeat. */
+	random?: number;
+};
+
+const VERSIONS: readonly unknown[] = [1, 0, -1, 1.5, -0, 2 ** 53, "1", ...OTHER];
+const ID_LISTS: readonly unknown[] = [
+	[],
+	["r-1", "r-2"],
+	["r-1", ""],
+	["r-1", text(65)],
+	[5],
+	many(1000, (i) => `r-${i}`),
+	many(1001, (i) => `r-${i}`),
+	"r-1",
+	...OTHER,
+];
+const ADDRESSES: readonly unknown[] = [
+	{},
+	{ API_URL: "https://api.example.com" },
+	{ "": "" },
+	{ [text(200)]: "x" },
+	{ [text(201)]: "x" },
+	{ A: text(2000) },
+	{ A: text(2001) },
+	{ A: 5 },
+	{ A: null },
+	[["A", "b"]],
+	...OTHER,
+];
+const DIGESTS: readonly unknown[] = [text(64, "a"), text(63, "a"), text(65, "a"), "", ...OTHER];
+const OPERATORS: readonly unknown[] = [
+	"exists",
+	"not_exists",
+	"equals",
+	"not_equals",
+	"contains",
+	"not_contains",
+	"prefix",
+	"not_prefix",
+	"EQUALS",
+	"",
+	...OTHER,
+];
+const condition = (operator: unknown, value?: unknown): Bag =>
+	value === undefined ? { pointer: "/repo", operator } : { pointer: "/repo", operator, value };
+const CONDITIONS: readonly unknown[] = [
+	[],
+	...OPERATORS.map((operator) => [condition(operator)]),
+	[condition("exists")],
+	[condition("equals", "acme/app")],
+	[condition("equals", { nested: [1, null] })],
+	[condition("contains", 5)],
+	[condition("nope")],
+	[{ pointer: text(256), operator: "exists" }],
+	[{ pointer: text(257), operator: "exists" }],
+	[{ operator: "exists" }],
+	[{ pointer: "/a", operator: "exists", extra: 1 }],
+	many(8, () => condition("exists")),
+	many(9, () => condition("exists")),
+	[null],
+	"exists",
+	...OTHER,
+];
+const rule = (): Bag => ({
+	agentId: "a-1",
+	serverAssetId: null,
+	toolName: "create_issue",
+	effect: "refuse",
+	conditions: [condition("equals", "acme/app")],
+	message: "Not on this repository",
+});
+const rulePools = (prefix: string): Record<string, readonly unknown[]> => ({
+	[`${prefix}agentId`]: [null, ...IDS],
+	[`${prefix}serverAssetId`]: [null, ...IDS],
+	[`${prefix}toolName`]: [null, "x", "", ...around(200), ...OTHER],
+	[`${prefix}effect`]: ["refuse", "allow", "limit", "deny", "", ...OTHER],
+	[`${prefix}conditions`]: CONDITIONS,
+	[`${prefix}message`]: ["Not here", "", " ", ...around(500), ...OTHER],
+});
 
 const SHAPES: Record<InputName, Shape> = {
 	workspaceSlug: { base: () => "acme", pools: { "": SLUGS } },
@@ -1084,6 +1201,179 @@ const SHAPES: Record<InputName, Shape> = {
 		base: () => ({ slug: "acme", before: { startedAt: 1000, id: "r-1" } }),
 		pools: { slug: SLUGS, before: cursors() },
 	},
+	registryRow: {
+		base: () => ({ slug: "acme", agentId: "a-1" }),
+		pools: { "": otherOwn(), slug: SLUGS, agentId: IDS },
+	},
+	registryBareRow: {
+		base: () => ({ slug: "acme", id: "r-1" }),
+		pools: { slug: SLUGS, id: IDS },
+	},
+	providerPick: {
+		base: () => ({ slug: "acme", provider: MODEL_PROVIDERS[0] }),
+		pools: { slug: SLUGS, provider: [...MODEL_PROVIDERS, "", "OpenAI", "nope", ...OTHER] },
+	},
+	assetRead: {
+		base: () => ({ slug: "acme", assetId: "a-1", version: 2 }),
+		pools: { slug: SLUGS, assetId: IDS, version: VERSIONS },
+	},
+	projectRepositories: {
+		base: () => ({ slug: "acme", projectId: "p-1", repositoryIds: ["r-1"] }),
+		pools: { slug: SLUGS, projectId: IDS, repositoryIds: ID_LISTS },
+	},
+	versionDiff: {
+		base: () => ({ slug: "acme", assetId: "a-1", from: 1, to: 2 }),
+		pools: { slug: SLUGS, assetId: IDS, from: VERSIONS, to: VERSIONS },
+	},
+	readyMadeSetup: {
+		base: () => ({ slug: "acme", setup: "node", addresses: { API_URL: "https://x.example" } }),
+		pools: {
+			slug: SLUGS,
+			setup: ["node", "", " ", ...around(100), ...OTHER],
+			addresses: ADDRESSES,
+		},
+	},
+	setupRepository: {
+		base: () => ({ slug: "acme", setupId: "s-1", repositoryId: "r-1" }),
+		pools: { slug: SLUGS, setupId: IDS, repositoryId: IDS },
+	},
+	agentChecks: {
+		base: () => ({ slug: "acme", agentIds: ["a-1"] }),
+		pools: { slug: SLUGS, agentIds: ID_LISTS },
+	},
+	autoAccept: {
+		base: () => ({ slug: "acme", autoAccept: true }),
+		pools: { slug: SLUGS, autoAccept: FLAGS },
+	},
+	toolPinAccept: {
+		base: () => ({ slug: "acme", assetId: "a-1", version: 3, pendingDigest: text(64, "f") }),
+		pools: { slug: SLUGS, assetId: IDS, version: VERSIONS, pendingDigest: DIGESTS },
+	},
+	toolRuleList: {
+		base: () => ({ slug: "acme" }),
+		pools: { "": otherOwn(), slug: SLUGS },
+	},
+	toolRuleCreate: {
+		base: () => ({ slug: "acme", rule: rule() }),
+		pools: { slug: SLUGS, rule: otherOwn(), ...rulePools("rule.") },
+	},
+	toolRuleEdit: {
+		base: () => ({ slug: "acme", id: "t-1", rule: rule() }),
+		pools: { slug: SLUGS, id: IDS, rule: otherOwn(), ...rulePools("rule.") },
+	},
+	// A page's search, as TanStack Router reads it from the address: text, numbers, flags, lists.
+	trackConnectedSearch: {
+		base: () => ({
+			trackConnected: "work",
+			workspaceName: "Acme",
+			workspaceSlug: "acme",
+			agentName: "Reviewer",
+		}),
+		pools: {
+			"": [{}, ...otherOwn()],
+			trackConnected: ["work", "triage", "Work", "", 1, true, ["work"], null],
+			workspaceName: ["", ...around(200), 5, null, ["a"]],
+			workspaceSlug: ["", ...around(100), 5, null],
+			agentName: ["", ...around(200), 5, false],
+		},
+	},
+	agentsPageSearch: {
+		base: () => ({ trackConnect: "denied", trackSource: "connected" }),
+		pools: {
+			"": [{}, { open: "agent" }, ...otherOwn()],
+			trackConnect: [
+				"denied",
+				"failed",
+				"unreadable",
+				"expired",
+				"busy",
+				"unreachable",
+				"ok",
+				"",
+				5,
+				null,
+			],
+			trackSource: [
+				"connected",
+				"denied",
+				"failed",
+				"duplicate",
+				"lost",
+				"",
+				5,
+				null,
+				["connected"],
+			],
+		},
+	},
+	chatConversation: {
+		base: () => ({ slug: "acme", conversationId: "c-1" }),
+		pools: { "": otherOwn(), slug: SLUGS, conversationId: IDS },
+	},
+	chatAgent: {
+		base: () => ({ slug: "acme", agentId: "a-1" }),
+		pools: { slug: SLUGS, agentId: IDS },
+	},
+	chatTeam: {
+		base: () => ({ slug: "acme", teamId: "t-1" }),
+		pools: { slug: SLUGS, teamId: IDS },
+	},
+	runRow: {
+		base: () => ({ slug: "acme", runId: "r-1" }),
+		pools: { "": otherOwn(), slug: SLUGS, runId: IDS },
+	},
+	runDraft: {
+		base: () => ({ slug: "acme", runId: "r-1", saved: true }),
+		pools: {
+			"": [{ slug: "acme", runId: "r-1", saved: false, extra: 1 }, ...otherOwn()],
+			runId: IDS,
+			saved: [false, "true", 1, null, undefined],
+		},
+	},
+	runExpectation: {
+		base: () => ({
+			slug: "acme",
+			runId: "r-1",
+			editRevision: REVISION,
+			path: "src/a.ts",
+			expected: "ok",
+		}),
+		pools: {
+			"": [{ slug: "acme", runId: "r-1", editRevision: REVISION, path: "a", expected: "", x: 1 }],
+			editRevision: REVISIONS,
+			path: ["", "a", ...around(4096), 5, null],
+			expected: ["", "x", EMOJI, 5, null],
+		},
+	},
+	runVerify: {
+		base: () => ({ slug: "acme", runId: "r-1", editRevision: REVISION }),
+		pools: {
+			"": [{ slug: "acme", runId: "r-1", editRevision: REVISION, saved: true }],
+			slug: SLUGS,
+			editRevision: REVISIONS,
+		},
+	},
+	runReplay: {
+		base: () => ({ slug: "acme", runId: "r-1", step: 3 }),
+		pools: {
+			"": [{ slug: "acme", runId: "r-1", step: 0, extra: 1 }],
+			step: [0, 1000, 1001, -1, -0, 1.5, "3", Number.NaN, Number.POSITIVE_INFINITY, null],
+		},
+	},
+	// Text at the limit, counted in UTF-16 units as zod and Valibot count it: each once, unmixed,
+	// so that the kept answers, which repeat it, stay small.
+	runExpectationLimit: {
+		base: () => ({ slug: "acme", runId: "r-1", editRevision: REVISION, path: "a", expected: "" }),
+		pools: {
+			expected: [
+				text(64 * 1024),
+				text(64 * 1024 + 1),
+				text(32 * 1024, EMOJI),
+				text(32 * 1024 + 1, EMOJI),
+			],
+		},
+		random: 0,
+	},
 };
 
 /** The value with `item` at `path` ("" for the whole value), or with that key left out. */
@@ -1106,7 +1396,7 @@ export function inputCases(random: number): InputCase[] {
 	seed = 606;
 	const out: InputCase[] = [];
 	for (const input of INPUTS) {
-		const { base, pools } = SHAPES[input];
+		const { base, pools, random: mixes = random } = SHAPES[input];
 		const paths = Object.keys(pools);
 		out.push({ input, value: base() });
 		for (const path of paths) {
@@ -1115,7 +1405,7 @@ export function inputCases(random: number): InputCase[] {
 			}
 			if (path !== "") out.push({ input, value: put(base(), path, undefined, true) });
 		}
-		for (let i = 0; i < random; i++) {
+		for (let i = 0; i < mixes; i++) {
 			let value: unknown = base();
 			const changes = 1 + Math.floor(next() * 3);
 			for (let j = 0; j < changes; j++) {

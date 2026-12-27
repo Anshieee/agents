@@ -89,7 +89,9 @@ describe("apply", () => {
 		expect(directoryFlag("-repo", "cmd")).toBe(" --dir=-repo");
 		expect(directoryFlag("my repo", "powershell")).toBe(" --dir 'my repo'");
 		expect(directoryFlag("a'b", "powershell")).toBe(" --dir 'a''b'");
+		expect(directoryFlag("team\u2019s repo", "powershell")).toBe(" --dir 'team\u2019\u2019s repo'");
 		expect(directoryFlag("-a'b", "powershell")).toBe(" --dir='-a''b'");
+		expect(directoryFlag("repo%USERNAME%", "cmd")).toBe(' --dir "repo"^%"USERNAME"^%');
 		expect(hintShell("linux", {})).toBe("posix");
 		expect(hintShell("win32", { SHELL: "/usr/bin/bash" })).toBe("posix");
 		expect(

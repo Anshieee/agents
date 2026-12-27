@@ -27,11 +27,20 @@ function quote(dir: string, shell: HintShell): string {
 		return BARE_POSIX.test(dir) ? dir : `'${dir.replaceAll("'", "'\\''")}'`;
 	}
 	if (shell === "powershell") {
-		return BARE_WINDOWS.test(dir) ? dir : `'${dir.replaceAll("'", "''")}'`;
+		return BARE_WINDOWS.test(dir)
+			? dir
+			: `'${dir.replace(/['\u2018-\u201B]/g, (ch) => ch + ch)}'`;
 	}
 	// Windows file names cannot contain double quotes, but escape any anyway for argv parsing.
 	// Trailing backslashes would escape the closing quote, so double only that final run.
-	return BARE_WINDOWS.test(dir)
-		? dir
-		: `"${dir.replaceAll('"', '\\"').replace(/\\+$/, (run) => run + run)}"`;
+	// Escape % outside double quotes with ^% so cmd does not expand environment variables.
+	if (BARE_WINDOWS.test(dir)) return dir;
+	const parts = dir.split("%").map((part, idx, arr) => {
+		if (part === "") return "";
+		const escaped = part.replaceAll('"', '\\"');
+		const finalPart =
+			idx === arr.length - 1 ? escaped.replace(/\\+$/, (run) => run + run) : escaped;
+		return `"${finalPart}"`;
+	});
+	return parts.filter((p, idx) => p !== "" || (idx > 0 && idx < parts.length)).join("^%");
 }

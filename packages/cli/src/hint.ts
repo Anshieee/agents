@@ -18,8 +18,9 @@ export function hintShell(
 	if (env.SHELL !== undefined && env.SHELL !== "") return "posix";
 	// Stock Windows already has two system PSModulePath entries that cmd inherits, and cmd
 	// started from PowerShell inherits its additions too, so the count cannot identify the
-	// active shell. Prefer cmd's double quotes: PowerShell accepts them as well, and
-	// GATEWEAVE_HINT_SHELL=powershell is available when `$` or backticks need escaping.
+	// active shell. Prefer cmd double-quote quoting as the safe fallback; plain paths work in
+	// both shells. For PowerShell-specific interpolation ($, backtick) or percent-bearing
+	// values, set GATEWEAVE_HINT_SHELL=powershell.
 	return "cmd";
 }
 
@@ -42,6 +43,7 @@ export function quoteHintArg(value: string, shell: HintShell = hintShell()): str
 	// Trailing backslashes in any quoted segment would escape its closing quote, so double them.
 	// Escape % outside double quotes with ^% so cmd does not expand environment variables.
 	if (BARE_WINDOWS.test(value)) return value;
+	if (value === "") return '""';
 	return value
 		.split("%")
 		.map((part) => {

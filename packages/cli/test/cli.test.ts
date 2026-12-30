@@ -97,6 +97,9 @@ describe("apply", () => {
 		expect(directoryFlag("foo%", "cmd")).toBe(' --dir "foo"^%');
 		expect(directoryFlag("a%b", "cmd")).toBe(' --dir "a"^%"b"');
 		expect(directoryFlag("%VAR%", "cmd")).toBe(' --dir ^%"VAR"^%');
+		// An explicit empty --dir is preserved; omitting --dir is a different case (no flag emitted).
+		expect(quoteHintArg("", "cmd")).toBe('""');
+		expect(directoryFlag("", "cmd")).toBe(' --dir ""');
 		expect(hintShell("linux", {})).toBe("posix");
 		expect(hintShell("win32", { SHELL: "/usr/bin/bash" })).toBe("posix");
 		// Stock Windows has two system PSModulePath entries that cmd inherits unchanged.
@@ -120,16 +123,31 @@ describe("apply", () => {
 
 	it("quotes the setup target and --url values for the active shell", async () => {
 		await put(join(base, "my setup"), SETUP);
-		const spaced = await cli("check", "./my setup");
-		expect(spaced.code).toBe(1);
-		expect(spaced.out).toContain("Run `gateweave-agents apply './my setup'` to write them.");
-
 		const flag = "gateweave-mail=https://mail.other.dev/mcp";
-		const withUrl = await cli("check", "mail", "--dir", "repo", "--url", flag);
-		expect(withUrl.code).toBe(1);
-		expect(withUrl.out).toContain(
-			`Run \`gateweave-agents apply mail --dir repo --url ${flag}\` to write them.`,
-		);
+		const ampersandFlag = "gateweave-mail=https://mail.example.com/mcp/1&2";
+		const previous = process.env.GATEWEAVE_HINT_SHELL;
+		process.env.GATEWEAVE_HINT_SHELL = "posix";
+		try {
+			const spaced = await cli("check", "./my setup");
+			expect(spaced.code).toBe(1);
+			expect(spaced.out).toContain("Run `gateweave-agents apply './my setup'` to write them.");
+
+			const withUrl = await cli("check", "mail", "--dir", "repo", "--url", flag);
+			expect(withUrl.code).toBe(1);
+			expect(withUrl.out).toContain(
+				`Run \`gateweave-agents apply mail --dir repo --url ${flag}\` to write them.`,
+			);
+
+			// A spaced target/dir and a URL containing & must survive shell parsing when copied.
+			const ampersand = await cli("check", "mail", "--dir", "my repo", "--url", ampersandFlag);
+			expect(ampersand.code).toBe(1);
+			expect(ampersand.out).toContain(
+				"Run `gateweave-agents apply mail --dir 'my repo' --url 'gateweave-mail=https://mail.example.com/mcp/1&2'` to write them.",
+			);
+		} finally {
+			if (previous === undefined) delete process.env.GATEWEAVE_HINT_SHELL;
+			else process.env.GATEWEAVE_HINT_SHELL = previous;
+		}
 
 		// A URL containing & would break the copied command without quoting in each shell.
 		const ampersand = "https://h/?a=1&b=2";
@@ -141,14 +159,18 @@ describe("apply", () => {
 		expect(quoteHintArg("./my setup", "powershell")).toBe("'./my setup'");
 		expect(quoteHintArg(flag, "powershell")).toBe(`'${flag}'`);
 
-		const previous = process.env.GATEWEAVE_HINT_SHELL;
+		const previousCmd = process.env.GATEWEAVE_HINT_SHELL;
 		process.env.GATEWEAVE_HINT_SHELL = "cmd";
 		try {
 			const cmd = await cli("check", "mail", "--dir", "repo", "--url", flag);
 			expect(cmd.out).toContain(`Run \`gateweave-agents apply mail --dir repo --url "${flag}"\``);
+			const cmdAmpersand = await cli("check", "mail", "--dir", "my repo", "--url", ampersandFlag);
+			expect(cmdAmpersand.out).toContain(
+				'Run `gateweave-agents apply mail --dir "my repo" --url "gateweave-mail=https://mail.example.com/mcp/1&2"` to write them.',
+			);
 		} finally {
-			if (previous === undefined) delete process.env.GATEWEAVE_HINT_SHELL;
-			else process.env.GATEWEAVE_HINT_SHELL = previous;
+			if (previousCmd === undefined) delete process.env.GATEWEAVE_HINT_SHELL;
+			else process.env.GATEWEAVE_HINT_SHELL = previousCmd;
 		}
 	});
 
@@ -294,20 +316,27 @@ describe("ready-made setups", () => {
 
 		const held = await cli("check", "mail", "--dir", "repo", "--url", `gateweave-mail=${url}`);
 		expect(held.code, held.out).toBe(0);
-		const moved = await cli(
-			"check",
-			"mail",
-			"--dir",
-			"repo",
-			"--url",
-			"gateweave-mail=https://mail.other.dev/mcp",
-		);
-		expect(moved.code).toBe(1);
-		expect(moved.out).toContain("differs  .mcp.json");
-		// The command it suggests is one that works.
-		expect(moved.out).toContain(
-			"Run `gateweave-agents apply mail --dir repo --url gateweave-mail=https://mail.other.dev/mcp`",
-		);
+		const previous = process.env.GATEWEAVE_HINT_SHELL;
+		process.env.GATEWEAVE_HINT_SHELL = "posix";
+		try {
+			const moved = await cli(
+				"check",
+				"mail",
+				"--dir",
+				"repo",
+				"--url",
+				"gateweave-mail=https://mail.other.dev/mcp",
+			);
+			expect(moved.code).toBe(1);
+			expect(moved.out).toContain("differs  .mcp.json");
+			// The command it suggests is one that works.
+			expect(moved.out).toContain(
+				"Run `gateweave-agents apply mail --dir repo --url gateweave-mail=https://mail.other.dev/mcp`",
+			);
+		} finally {
+			if (previous === undefined) delete process.env.GATEWEAVE_HINT_SHELL;
+			else process.env.GATEWEAVE_HINT_SHELL = previous;
+		}
 
 		for (const args of [
 			["--url", "gateweave-mail"],
